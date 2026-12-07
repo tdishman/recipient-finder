@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delivered To</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<script src="recipient.js"></script>
+<style>
+  :root { --fg:#1f1f1f; --muted:#616161; --line:#e0e0e0; --accent:#0f6cbd; --bg:#fff; --chip:#f5f5f5; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#f0f0f0; --muted:#adadad; --line:#3d3d3d; --accent:#479ef5; --bg:#1f1f1f; --chip:#2b2b2b; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:14px; font:14px/1.4 "Segoe UI", system-ui, sans-serif; color:var(--fg); background:var(--bg); }
+  .label { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin-bottom:4px; }
+  .addr { font-size:17px; font-weight:600; word-break:break-all; user-select:all; }
+  .src { font-size:12px; color:var(--muted); margin-top:2px; }
+  .guess { color:#bc4b09; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  button, a.btn { font:inherit; font-size:13px; padding:6px 12px; border-radius:4px; border:1px solid var(--line);
+    background:var(--chip); color:var(--fg); cursor:pointer; text-decoration:none; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  hr { border:0; border-top:1px solid var(--line); margin:16px 0; }
+  ul { list-style:none; padding:0; margin:0; }
+  li { padding:6px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:8px; align-items:center; }
+  li .a { word-break:break-all; font-size:13px; }
+  li .s { font-size:11px; color:var(--muted); }
+  li button { padding:2px 8px; font-size:12px; flex-shrink:0; }
+  details summary { cursor:pointer; color:var(--muted); font-size:12px; }
+  textarea { width:100%; min-height:80px; margin-top:6px; font:13px Consolas, monospace; background:var(--bg); color:var(--fg);
+    border:1px solid var(--line); border-radius:4px; padding:6px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  #status { font-size:12px; color:var(--muted); min-height:16px; margin-top:6px; }
+</style>
+</head>
+<body>
+  <div id="main"><div class="src">Loading…</div></div>
+  <div id="status"></div>
+
+  <hr>
+  <details id="others"><summary>All addresses found in headers</summary><ul id="list"></ul></details>
+  <hr>
+  <details id="settings">
+    <summary>My domains &amp; addresses</summary>
+    <div class="hint">One per line. A domain (tylerd.com) matches any address at it or its subdomains; a full address matches exactly.</div>
+    <textarea id="patterns" spellcheck="false"></textarea>
+    <div class="row"><button id="save">Save</button></div>
+  </details>
+
+<script>
+(function () {
+  var KEY = "myPatterns";
+  var patterns = [];
+  var primary = "";
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]; }); }
+  function status(msg) { $("status").textContent = msg || ""; if (msg) setTimeout(function () { if ($("status").textContent === msg) $("status").textContent = ""; }, 2500); }
+
+  function copy(text) {
+    function fallback() {
+      var t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select();
+      try { document.execCommand("copy"); status("Copied " + text); } catch (e) { status("Copy failed — select the address and press Ctrl+C"); }
+      document.body.removeChild(t);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { status("Copied " + text); }, fallback);
+    } else fallback();
+  }
+
+  function loadSettings() {
+    var saved = Office.context.roamingSettings.get(KEY);
+    primary = (Office.context.mailbox.userProfile.emailAddress || "").toLowerCase();
+    if (saved && saved.length) patterns = saved;
+    else patterns = primary ? [primary.split("@")[1]] : [];
+    $("patterns").value = patterns.join("\n");
+    if (!saved) $("settings").open = true;
+  }
+
+  function saveSettings() {
+    patterns = $("patterns").value.split(/[\s,;]+/).map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+    Office.context.roamingSettings.set(KEY, patterns);
+    Office.context.roamingSettings.saveAsync(function (r) {
+      status(r.status === Office.AsyncResultStatus.Succeeded ? "Saved" : "Couldn't save: " + r.error.message);
+      render();
+    });
+  }
+
+  function notify(text) {
+    var item = Office.context.mailbox.item;
+    if (!item || !item.notificationMessages) return;
+    item.notificationMessages.replaceAsync("deliveredTo", {
+      type: Office.MailboxEnums.ItemNotificationMessageType.InformationalMessage,
+      message: text.slice(0, 150),
+      icon: "Icon.16x16",
+      persistent: false
+    });
+  }
+
+  function render() {
+    var item = Office.context.mailbox.item;
+    if (!item) { $("main").innerHTML = '<div class="src">Select a message.</div>'; $("list").innerHTML = ""; return; }
+    if (!item.getAllInternetHeadersAsync) { $("main").innerHTML = '<div class="src">This Outlook version doesn\'t expose message headers to add-ins.</div>'; return; }
+    var itemId = item.itemId;
+    item.getAllInternetHeadersAsync(function (res) {
+      if (Office.context.mailbox.item && Office.context.mailbox.item.itemId !== itemId) return; // selection moved on
+      if (res.status !== Office.AsyncResultStatus.Succeeded) {
+        $("main").innerHTML = '<div class="src">Couldn\'t read headers: ' + esc(res.error.message) + '</div>'; return;
+      }
+      var raw = res.value || "";
+      var r = RecipientFinder.findRecipient(raw, { patterns: patterns, primaryAddress: primary });
+      var unsub = RecipientFinder.unsubscribeUrl(raw);
+
+      var html;
+      if (!raw) html = '<div class="src">No internet headers on this message (probably sent from inside your organization).</div>';
+      else if (!r.best) html = '<div class="src">No recipient address found in the headers.</div>';
+      else {
+        html = '<div class="label">Delivered to</div>' +
+          '<div class="addr" id="best">' + esc(r.best) + '</div>' +
+          '<div class="src' + (r.guessed ? ' guess' : '') + '">' +
+          (r.guessed ? 'Best guess — none of your listed domains matched. ' : 'from ') + esc(r.bestSource) + '</div>' +
+          '<div class="row"><button class="primary" id="copyBest">Copy address</button>' +
+          (unsub ? '<a class="btn" href="' + esc(unsub) + '" target="_blank" rel="noopener noreferrer">Open unsubscribe page</a>' : '') +
+          '</div>';
+        notify("Delivered to: " + r.best);
+      }
+      $("main").innerHTML = html;
+      var cb = $("copyBest"); if (cb) cb.onclick = function () { copy(r.best); };
+
+      $("list").innerHTML = r.all.map(function (e, i) {
+        return '<li><div><div class="a">' + esc(e.address) + (e.mine ? ' ✓' : '') + '</div><div class="s">' + esc(e.sources.join(", ")) +
+          '</div></div><button data-i="' + i + '">Copy</button></li>';
+      }).join("") || '<li><span class="s">None</span></li>';
+      Array.prototype.forEach.call($("list").querySelectorAll("button"), function (b) {
+        b.onclick = function () { copy(r.all[+b.getAttribute("data-i")].address); };
+      });
+    });
+  }
+
+  Office.onReady(function () {
+    loadSettings();
+    $("save").onclick = saveSettings;
+    render();
+    // When the pane is pinned, follow the selection.
+    Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, render);
+  });
+})();
+</script>
+</body>
+</html>
